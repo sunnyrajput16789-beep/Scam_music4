@@ -22,9 +22,9 @@ from pyrogram.types import Message
 from youtubesearchpython.__future__ import VideosSearch, Playlist
 import aiohttp
 
-API_URL = os.environ.get("YTPROXY", "https://api.onegrab.fun")
+API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in")
 
-API_KEY = os.environ.get("YT_API_KEY", "9ba6e2_7pX9x1Jx-cWKXLoVFcvg3a_2X-fW3LU1")
+API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsyHni30VLOqwJMpBJXADU")
 
 DOWNLOAD_DIR = "downloads"
 CACHE_CHANNEL = int(os.environ.get("CACHE_CHANNEL", "-1003932573662"))
