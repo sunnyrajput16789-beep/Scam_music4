@@ -23,16 +23,25 @@ from youtubesearchpython.__future__ import VideosSearch, Playlist
 import aiohttp
 
 API_URL = os.environ.get("SHRUTI_API_URL", "https://api.shrutibots.in")
-
 API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsjP8WyWa3Zk9BSYCareJI")
 
 DOWNLOAD_DIR = "downloads"
-CACHE_CHANNEL = int(os.environ.get("CACHE_CHANNEL", "-1003932573662"))
+CACHE_CHANNEL = int(os.environ.get("CACHE_CHANNEL", "0"))
 
 
 def time_to_seconds(time):
     stringt = str(time)
     return sum(int(x) * 60 ** i for i, x in enumerate(reversed(stringt.split(":"))))
+
+
+def _extract_video_id(link: str) -> str:
+    if "v=" in link:
+        return link.split("v=")[-1].split("&")[0]
+    if "youtu.be/" in link:
+        return link.split("youtu.be/")[-1].split("?")[0].split("&")[0]
+    if "/shorts/" in link:
+        return link.split("/shorts/")[-1].split("?")[0].split("&")[0]
+    return link.strip()
 
 
 async def _get_cache_channel():
@@ -69,8 +78,8 @@ async def _upload_to_cache(video_id: str, media_type: str, file_path: str):
                 {"$set": {"chat_id": channel_id, "message_id": sent.id}},
                 upsert=True,
             )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[CACHE UPLOAD ERROR] {e}")
 
 
 async def _download_from_cache(video_id: str, media_type: str, file_path: str):
@@ -92,13 +101,59 @@ async def _download_from_cache(video_id: str, media_type: str, file_path: str):
         if downloaded and os.path.exists(downloaded) and os.path.getsize(downloaded) > 0:
             return downloaded
         return None
-    except Exception:
+    except Exception as e:
+        print(f"[CACHE DOWNLOAD ERROR] {e}")
         return None
 
 
-async def download_song(link: str) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+def _ytdlp_download_sync(video_id: str, media_type: str, file_path: str):
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    if media_type == "audio":
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(DOWNLOAD_DIR, f"{video_id}.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    else:
+        ydl_opts = {
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": file_path,
+            "merge_output_format": "mp4",
+            "quiet": True,
+            "no_warnings": True,
+        }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+
+    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+        return file_path
+    return None
+
+
+async def _download_via_ytdlp(video_id: str, media_type: str, file_path: str):
+    try:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None, _ytdlp_download_sync, video_id, media_type, file_path
+        )
+    except Exception as e:
+        print(f"[YTDLP FALLBACK ERROR] {e}")
+        return None
+
+
+async def download_song(link: str) -> Union[str, None]:
+    video_id = _extract_video_id(link)
     if not video_id or len(video_id) < 3:
+        print(f"[YT ERROR] Invalid video_id: {link}")
         return None
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -106,40 +161,51 @@ async def download_song(link: str) -> str:
     if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
         return file_path
 
-    # 1. Pehle MongoDB + Telegram Channel Cache check karo (0 API call)
+    # 1. Pehle MongoDB + Telegram Channel Cache check karo
     cached_file = await _download_from_cache(video_id, "audio", file_path)
     if cached_file:
         return cached_file
 
-    # 2. Cache mein nahi mila toh API se download karo aur background mein save kar do
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{API_URL}/download",
-                params={"url": video_id, "type": "audio", "api_key": API_KEY},
-                timeout=aiohttp.ClientTimeout(total=300),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                with open(file_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(131072):
-                        f.write(chunk)
-        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-            asyncio.create_task(_upload_to_cache(video_id, "audio", file_path))
-            return file_path
-        return None
-    except Exception:
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
-        return None
+    # 2. API se download karo
+    if API_KEY:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{API_URL}/download",
+                    params={"url": video_id, "type": "audio", "api_key": API_KEY},
+                    timeout=aiohttp.ClientTimeout(total=300),
+                ) as resp:
+                    if resp.status == 200:
+                        with open(file_path, "wb") as f:
+                            async for chunk in resp.content.iter_chunked(131072):
+                                f.write(chunk)
+                    else:
+                        print(f"[API AUDIO ERROR] Status: {resp.status} | {await resp.text()}")
+            if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+                asyncio.create_task(_upload_to_cache(video_id, "audio", file_path))
+                return file_path
+        except Exception as e:
+            print(f"[API AUDIO EXCEPTION] {e}")
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+    else:
+        print("[YT WARNING] SHRUTI_API_KEY not set in Heroku Config Vars. Trying yt-dlp fallback...")
+
+    # 3. API fail ho toh yt-dlp fallback
+    fallback_file = await _download_via_ytdlp(video_id, "audio", file_path)
+    if fallback_file:
+        asyncio.create_task(_upload_to_cache(video_id, "audio", fallback_file))
+        return fallback_file
+    return None
 
 
-async def download_video(link: str) -> str:
-    video_id = link.split("v=")[-1].split("&")[0] if "v=" in link else link
+async def download_video(link: str) -> Union[str, None]:
+    video_id = _extract_video_id(link)
     if not video_id or len(video_id) < 3:
+        print(f"[YT ERROR] Invalid video_id: {link}")
         return None
 
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -147,35 +213,45 @@ async def download_video(link: str) -> str:
     if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
         return file_path
 
-    # 1. Pehle MongoDB + Telegram Channel Cache check karo (0 API call)
+    # 1. Pehle MongoDB + Telegram Channel Cache check karo
     cached_file = await _download_from_cache(video_id, "video", file_path)
     if cached_file:
         return cached_file
 
-    # 2. Cache mein nahi mila toh API se download karo aur background mein save kar do
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"{API_URL}/download",
-                params={"url": video_id, "type": "video", "api_key": API_KEY},
-                timeout=aiohttp.ClientTimeout(total=600),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                with open(file_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(131072):
-                        f.write(chunk)
-        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-            asyncio.create_task(_upload_to_cache(video_id, "video", file_path))
-            return file_path
-        return None
-    except Exception:
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
-        return None
+    # 2. API se download karo
+    if API_KEY:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{API_URL}/download",
+                    params={"url": video_id, "type": "video", "api_key": API_KEY},
+                    timeout=aiohttp.ClientTimeout(total=600),
+                ) as resp:
+                    if resp.status == 200:
+                        with open(file_path, "wb") as f:
+                            async for chunk in resp.content.iter_chunked(131072):
+                                f.write(chunk)
+                    else:
+                        print(f"[API VIDEO ERROR] Status: {resp.status} | {await resp.text()}")
+            if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+                asyncio.create_task(_upload_to_cache(video_id, "video", file_path))
+                return file_path
+        except Exception as e:
+            print(f"[API VIDEO EXCEPTION] {e}")
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+    else:
+        print("[YT WARNING] SHRUTI_API_KEY not set in Heroku Config Vars. Trying yt-dlp fallback...")
+
+    # 3. API fail ho toh yt-dlp fallback
+    fallback_file = await _download_via_ytdlp(video_id, "video", file_path)
+    if fallback_file:
+        asyncio.create_task(_upload_to_cache(video_id, "video", fallback_file))
+        return fallback_file
+    return None
 
 
 class YouTubeAPI:
@@ -352,7 +428,7 @@ class YouTubeAPI:
         songvideo: Union[bool, str] = None,
         format_id: Union[bool, str] = None,
         title: Union[bool, str] = None,
-    ) -> str:
+    ) -> Union[tuple, str]:
         if videoid:
             link = self.base + link
         try:
@@ -363,7 +439,8 @@ class YouTubeAPI:
             if downloaded_file:
                 return downloaded_file, True
             return None, False
-        except Exception:
+        except Exception as e:
+            print(f"[DOWNLOAD METHOD ERROR] {e}")
             return None, False
 
 
